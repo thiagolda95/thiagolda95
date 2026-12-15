@@ -1,0 +1,556 @@
+// =============================================================================
+// Banco do Telemonitoramento na APS: motor de priorização (schema telemon)
+// Versão DBML de sql/01_estrutura.sql, para dbdiagram.io e ferramentas DBML.
+//
+// A fonte da verdade é sql/01_estrutura.sql. O DBML não representa:
+//   * índices únicos PARCIAIS (aparecem como índice comum, com nota);
+//   * coluna gerada alerta.gatilho_chave (aparece como int, com nota);
+//   * FK adiável acompanhamento.classificacao_atual_id (nota na coluna);
+//   * colunas DESC em índices (aparecem ascendentes, com nota);
+//   * a visão vw_matriz_regras.
+// Os dados do catálogo (5 matrizes) estão em sql/02_catalogo.sql.
+// =============================================================================
+
+Project telemonitoramento {
+  database_type: 'PostgreSQL'
+  Note: '''
+  # Telemonitoramento na APS · motor de priorização
+
+  Protocolo de Telemonitoramento na APS (SEMSA Manaus, 13/11/2026), capítulos 6, 8, 9 e 11.
+
+  * **Catálogo**: matrizes como dados. Critério (dimensão A-E, nível, pontos) → regras (OU) → condições (E).
+  * **Operacional**: cidadão, acompanhamento por linha de cuidado, contatos síncronos/assíncronos, medições, achados, eventos, orientações.
+  * **Resultado**: histórico de classificações (escore e prioridade) e alertas com prazo.
+
+  Regras de cálculo: docs/especificacao_do_motor.md.
+  '''
+}
+
+// -----------------------------------------------------------------------------
+// Catálogo / parametrização: as matrizes do protocolo como dados (muda só com nova versão do protocolo)
+// -----------------------------------------------------------------------------
+
+Table telemon.parametro {
+  chave     text    [pk, note: 'Identificador do parâmetro, ex.: PRAZO_ALERTA_VITAL_HORAS']
+  valor     numeric [not null]
+  descricao text    [not null]
+
+  Note: 'Parâmetros numéricos globais: prazos, corte de alerta vital, tentativas, cotas da fila (itens 6.3, 6.6 e 11.2)'
+}
+
+Table telemon.linha_cuidado {
+  codigo        text    [pk]
+  nome          text    [not null]
+  possui_matriz boolean [not null, default: true, note: 'false = sem matriz de priorização (sífilis na gestação, hanseníase, HPV): cadência por parâmetro ou pactuação']
+
+  Note: 'Linhas de cuidado do telemonitoramento (HAS, DM, PNAR, TB, COVID e as sem matriz)'
+}
+
+Table telemon.matriz {
+  id            serial  [pk]
+  linha_cuidado text    [not null]
+  versao        text    [not null]
+  vigente_desde date    [not null]
+  ativa         boolean [not null, default: true, note: 'Apenas uma matriz ativa por linha de cuidado (índice matriz_uma_ativa_por_linha)']
+  observacao    text
+
+  indexes {
+    (linha_cuidado, versao) [unique, name: 'matriz_linha_cuidado_versao_key']
+    (linha_cuidado) [name: 'matriz_uma_ativa_por_linha', note: 'Índice ÚNICO PARCIAL no banco: WHERE ativa']
+  }
+
+  Note: 'Versão da matriz de priorização de uma linha de cuidado. Nova versão = nova linha; a anterior fica inativa e continua referenciada pelo histórico'
+}
+Ref: telemon.matriz.linha_cuidado > telemon.linha_cuidado.codigo
+
+Table telemon.faixa_prioridade {
+  prioridade                text [pk, check: `prioridade IN ('BAIXA', 'MODERADA', 'ALTA')`]
+  ordem                     int  [not null, unique, note: '1 = menos grave. Usada para saber se a prioridade piorou (reclassificado)']
+  escore_min                int  [not null]
+  escore_max                int  [note: 'NULL = sem teto']
+  modalidade                text [not null, check: `modalidade IN ('SINCRONO', 'ASSINCRONO')`]
+  intervalo_padrao_dias     int  [not null, check: `intervalo_padrao_dias > 0`, note: 'Cadência de contato quando nada foi pactuado no acompanhamento']
+  reavaliacao_sincrona_dias int  [check: `reavaliacao_sincrona_dias > 0`, note: 'BAIXA: reavaliação síncrona trimestral, mesmo em automonitoramento']
+  descricao                 text [not null]
+
+  checks {
+    `(escore_max IS NULL) OR (escore_max >= escore_min)`
+  }
+
+  Note: 'Faixas de prioridade pelo escore total (item 6.3) e a modalidade de contato que cada uma implica (6.4 e 6.5)'
+}
+
+Table telemon.tipo_medicao {
+  codigo           text    [pk]
+  nome             text    [not null]
+  unidade          text    [not null]
+  minimo_plausivel numeric [not null, note: 'Abaixo disto o valor é erro de digitação e deve ser recusado na entrada']
+  maximo_plausivel numeric [not null, note: 'Acima disto o valor é erro de digitação e deve ser recusado na entrada']
+
+  checks {
+    `maximo_plausivel > minimo_plausivel`
+  }
+
+  Note: 'Tipos de medição aceitos (PA, glicemia, SpO2, peso...)'
+}
+
+Table telemon.tipo_evento {
+  codigo text [pk]
+  nome   text [not null]
+
+  Note: 'Eventos assistenciais contados em janelas de tempo (urgência, internação), dimensão B'
+}
+
+Table telemon.fator {
+  codigo        text [pk]
+  nome          text [not null]
+  tipo          text [not null, check: `tipo IN ('SINTOMA', 'SINAL', 'CONDICAO', 'COMPLICACAO', 'TRATAMENTO', 'SOCIAL', 'COMPORTAMENTAL', 'PSICOLOGICO', 'GESTACAO', 'RISCO_CV', 'PROCESSO')`]
+  validade_dias int  [check: `validade_dias > 0`, note: 'Por quantos dias um achado deste fator vale sem ser encerrado. NULL = vale até ser encerrado (fim_em)']
+  fonte         text [note: 'Onde o dado costuma ser coletado (PEC, seção do SIT, GAL...)']
+
+  Note: 'Tudo o que é presente/ausente para a matriz: sintomas, sinais, comorbidades, complicações, tratamentos, barreiras sociais, fatores psicológicos, gestação, processo (faltoso de TDO)'
+}
+
+Table telemon.grupo_fator {
+  grupo text [not null]
+  fator text [not null]
+
+  indexes {
+    (grupo, fator) [pk]
+    (fator) [name: 'grupo_fator_fator_idx']
+  }
+
+  Note: 'Agrupamentos de fatores usados pelas regras (ex.: LISTA_B_HAS, BARREIRA_GRAVE, ALARME_HAS). Um fator pode estar em vários grupos'
+}
+Ref: telemon.grupo_fator.fator > telemon.fator.codigo [delete: cascade]
+
+Table telemon.fator_codigo_clinico {
+  sistema text [not null, check: `sistema IN ('CID10', 'CIAP2')`]
+  prefixo text [not null, check: `prefixo ~ '^[A-Z0-9]+$'`, note: 'Código sem ponto, em maiúsculas. Casa por prefixo: I10 casa com I10, I10.0 e I100']
+  fator   text [not null]
+
+  indexes {
+    (sistema, prefixo, fator) [pk]
+    (fator) [name: 'fator_codigo_clinico_fator_idx']
+  }
+
+  Note: 'Tradução dos Problemas e Condições do PEC (CID-10 / CIAP-2) em fatores'
+}
+Ref: telemon.fator_codigo_clinico.fator > telemon.fator.codigo [delete: cascade]
+
+Table telemon.criterio {
+  id        serial  [pk]
+  matriz_id int     [not null]
+  dimensao  char(1) [not null, check: `dimensao IN ('A'::bpchar, 'B'::bpchar, 'C'::bpchar, 'D'::bpchar, 'E'::bpchar)`, note: 'A criticidade clínica · B vulnerabilidade clínica · C barreiras e fragilidade · D adesão · E fatores customizáveis']
+  grupo     text    [not null, note: 'Pontos da dimensão = soma, entre grupos, do maior ponto atendido em cada grupo. A a D usam um grupo só (vale o nível mais grave); em E cada fator tem o seu grupo (os fatores se somam)']
+  nivel     text    [not null, note: 'Nome do nível (Leve, Moderado, Grave, Crítico...). Em A, é o nível de criticidade exibido']
+  pontos    int     [not null, check: `pontos >= 0`]
+  descricao text    [not null]
+
+  indexes {
+    (matriz_id) [name: 'criterio_matriz_id_idx']
+  }
+
+  Note: 'Uma linha das tabelas da matriz: dimensão, nível e pontos. Atendido quando ao menos uma de suas regras é verdadeira'
+}
+Ref: telemon.criterio.matriz_id > telemon.matriz.id [delete: cascade]
+
+Table telemon.gatilho {
+  id            serial [pk]
+  matriz_id     int    [not null]
+  codigo        text   [not null]
+  descricao     text   [not null]
+  efeito        text   [not null, check: `efeito IN ('ALERTA_24H', 'NAVEGACAO_APS', 'PRIORIDADE_ALTA', 'ROTEAMENTO')`, note: 'ALERTA_24H: contato e supervisão no prazo · NAVEGACAO_APS: navegação à APS no prazo (supervisão) · PRIORIDADE_ALTA: força prioridade ALTA · ROTEAMENTO: indica outra linha de cuidado']
+  prazo_horas   int    [check: `prazo_horas > 0`, note: 'Prazo da ação. NULL = usa o parâmetro PRAZO_ALERTA_VITAL_HORAS (ou PRAZO_ESCORE_ALTO_HORAS para PRIORIDADE_ALTA)']
+  linha_destino text   [note: 'Obrigatória para ROTEAMENTO (ex.: gestante com HAS/DM -> PNAR)']
+
+  indexes {
+    (matriz_id, codigo) [unique, name: 'gatilho_matriz_id_codigo_key']
+    (matriz_id) [name: 'gatilho_matriz_id_idx']
+  }
+
+  checks {
+    `(efeito <> 'ROTEAMENTO') OR (linha_destino IS NOT NULL)`
+  }
+
+  Note: 'Regras da linha de cuidado que NÃO somam pontos, mas geram uma ação (item 6.3 e capítulo 8)'
+}
+Ref: telemon.gatilho.linha_destino > telemon.linha_cuidado.codigo
+Ref: telemon.gatilho.matriz_id > telemon.matriz.id [delete: cascade]
+
+Table telemon.regra {
+  id          serial [pk]
+  criterio_id int    [note: 'Preencher exatamente um entre criterio_id e gatilho_id']
+  gatilho_id  int
+  descricao   text   [note: 'Leitura humana das condições (não é interpretada)']
+
+  indexes {
+    (criterio_id) [name: 'regra_criterio_id_idx']
+    (gatilho_id) [name: 'regra_gatilho_id_idx']
+  }
+
+  checks {
+    `num_nonnulls(criterio_id, gatilho_id) = 1`
+  }
+
+  Note: 'Conjunto de condições ligadas por E. As várias regras de um mesmo critério ou gatilho se ligam por OU'
+}
+Ref: telemon.regra.criterio_id > telemon.criterio.id [delete: cascade]
+Ref: telemon.regra.gatilho_id > telemon.gatilho.id [delete: cascade]
+
+Table telemon.regra_condicao {
+  id           serial  [pk]
+  regra_id     int     [not null]
+  tipo         text    [not null, check: `tipo IN ('SEMPRE', 'FATOR', 'CONTAGEM_FATORES', 'MEDICAO', 'VARIACAO_MEDICAO', 'IDADE', 'EVENTO', 'ADESAO')`, note: 'SEMPRE · FATOR · CONTAGEM_FATORES · MEDICAO · VARIACAO_MEDICAO · IDADE · EVENTO · ADESAO']
+  fator        text    [note: 'FATOR: o fator exigido (ou use grupo_fator)']
+  grupo_fator  text    [note: 'FATOR: qualquer fator do grupo ativo · CONTAGEM_FATORES: grupo cujos fatores ativos são contados']
+  medicao      text
+  agregacao    text    [check: `agregacao IN ('ULTIMA', 'MEDIA_ULTIMAS', 'PIOR')`, note: 'MEDICAO: ULTIMA (leitura mais recente) · MEDIA_ULTIMAS (média das n_leituras mais recentes) · PIOR (maior valor para > e >=, menor para < e <=, na janela)']
+  n_leituras   int     [check: `n_leituras > 0`]
+  janela_horas int     [check: `janela_horas > 0`, note: 'Só considera dados com data dentro das últimas janela_horas antes do cálculo']
+  evento       text
+  direcao      text    [check: `direcao IN ('QUEDA', 'AUMENTO')`, note: 'VARIACAO_MEDICAO: QUEDA (referência = maior valor anterior na janela) ou AUMENTO (referência = menor valor anterior)']
+  unidade      text    [check: `unidade IN ('PCT', 'ABS')`, note: 'VARIACAO_MEDICAO: PCT (% da referência) ou ABS (mesma unidade da medição)']
+  operador     text    [check: `operador IN ('>', '>=', '<', '<=', '=', 'ENTRE')`, note: 'Comparação do valor apurado com v1 (ENTRE: v1 a v2, inclusive)']
+  v1           numeric
+  v2           numeric
+  negar        boolean [not null, default: false, note: 'Inverte o resultado da condição']
+
+  indexes {
+    (regra_id) [name: 'regra_condicao_regra_id_idx']
+  }
+
+  checks {
+    `(tipo <> 'FATOR') OR (num_nonnulls(fator, grupo_fator) = 1)`
+    `(tipo <> 'CONTAGEM_FATORES') OR ((grupo_fator IS NOT NULL) AND (operador IS NOT NULL))`
+    `(operador IS DISTINCT FROM 'ENTRE') OR (v2 IS NOT NULL)`
+    `(tipo <> 'MEDICAO') OR ((medicao IS NOT NULL) AND (agregacao IS NOT NULL) AND (operador IS NOT NULL))`
+    `(tipo <> 'MEDICAO') OR (agregacao <> 'PIOR') OR ((janela_horas IS NOT NULL) AND (operador IN ('>', '>=', '<', '<=')))`
+    `(tipo <> 'MEDICAO') OR (agregacao <> 'MEDIA_ULTIMAS') OR (n_leituras IS NOT NULL)`
+    `(tipo <> 'VARIACAO_MEDICAO') OR ((medicao IS NOT NULL) AND (direcao IS NOT NULL) AND (unidade IS NOT NULL) AND (janela_horas IS NOT NULL) AND (operador IS NOT NULL))`
+    `(tipo <> 'IDADE') OR (operador IS NOT NULL)`
+    `(tipo <> 'EVENTO') OR ((evento IS NOT NULL) AND (janela_horas IS NOT NULL) AND (operador IS NOT NULL))`
+    `(tipo <> 'ADESAO') OR (operador IS NOT NULL)`
+    `(operador IS NULL) OR (v1 IS NOT NULL)`
+  }
+
+  Note: 'Condição atômica de uma regra. A semântica de cada tipo está em docs/especificacao_do_motor.md'
+}
+Ref: telemon.regra_condicao.evento > telemon.tipo_evento.codigo
+Ref: telemon.regra_condicao.fator > telemon.fator.codigo
+Ref: telemon.regra_condicao.medicao > telemon.tipo_medicao.codigo
+Ref: telemon.regra_condicao.regra_id > telemon.regra.id [delete: cascade]
+
+// -----------------------------------------------------------------------------
+// Dados operacionais: o que acontece com o cidadão (SIT, PEC, automonitoramento)
+// -----------------------------------------------------------------------------
+
+Table telemon.unidade_saude {
+  cnes     text [pk]
+  nome     text [not null]
+  distrito text [note: 'Norte, Sul, Leste, Oeste, Rural']
+
+  Note: 'Unidades de saúde de referência do cidadão'
+}
+
+Table telemon.cidadao {
+  id              bigserial   [pk]
+  cns             text        [unique]
+  cpf             text        [unique]
+  nome            text        [not null]
+  nome_mae        text
+  data_nascimento date        [not null, note: 'Base das condições de IDADE (dimensão E)']
+  sexo            text
+  telefone        text
+  email           text
+  unidade_cnes    text
+  recusa_tcle_em  timestamptz [note: 'Recusa do TCLE: impede nova inclusão em acompanhamento (protocolo 5.5)']
+  obito_em        date        [note: 'Óbito: impede nova inclusão em acompanhamento']
+  criado_em       timestamptz [not null, default: `now()`]
+
+  indexes {
+    (unidade_cnes) [name: 'cidadao_unidade_cnes_idx']
+  }
+
+  Note: 'Cidadão telemonitorado. CNS e CPF são únicos, mas opcionais (ex.: pessoa em situação de rua sem documento)'
+}
+Ref: telemon.cidadao.unidade_cnes > telemon.unidade_saude.cnes
+
+Table telemon.problema_condicao {
+  id            bigserial   [pk]
+  cidadao_id    bigint      [not null]
+  sistema       text        [not null, check: `sistema IN ('CID10', 'CIAP2')`]
+  codigo        text        [not null, note: 'Código como veio do PEC (com ou sem ponto)']
+  situacao      text        [not null, default: 'ATIVO', check: `situacao IN ('ATIVO', 'RESOLVIDO')`]
+  inicio_em     timestamptz [note: 'NULL = considerar registrado_em']
+  fim_em        timestamptz
+  origem        text        [not null, default: 'PEC']
+  registrado_em timestamptz [not null, default: `now()`]
+
+  indexes {
+    (cidadao_id) [name: 'problema_condicao_cidadao_id_idx']
+  }
+
+  checks {
+    `(fim_em IS NULL) OR (inicio_em IS NULL) OR (fim_em >= inicio_em)`
+  }
+
+  Note: 'Espelho da lista de Problemas e Condições do PEC (CID-10 / CIAP-2). Vira fator via fator_codigo_clinico'
+}
+Ref: telemon.problema_condicao.cidadao_id > telemon.cidadao.id [delete: cascade]
+
+Table telemon.acompanhamento {
+  id                      bigserial   [pk]
+  cidadao_id              bigint      [not null]
+  linha_cuidado           text        [not null]
+  status                  text        [not null, default: 'ATIVO', check: `status IN ('ATIVO', 'ENCERRADO')`]
+  origem                  text        [not null, default: 'EXTRACAO', check: `origem IN ('EXTRACAO', 'TRIAGEM_ATIVA', 'INDICACAO_TELESSAUDE', 'RETORNO_SISREG', 'ROTEAMENTO')`, note: 'Como entrou: extração do PEC, triagem ativa, indicação do Telessaúde, retorno pós-SISREG ou roteamento de outra linha']
+  chamado_origem_id       bigint      [note: 'Acompanhamento anterior que originou este (retorno pós-exame SISREG, roteamento)']
+  incluido_em             timestamptz [not null, default: `now()`]
+  intervalo_pactuado_dias int         [check: `intervalo_pactuado_dias > 0`, note: 'Cadência de contato síncrono pactuada (semanal 7, quinzenal 15, mensal 30). NULL = intervalo padrão da faixa']
+  questionarios_por_mes   int         [check: `questionarios_por_mes IN (1, 2, 4)`, note: 'Automonitoramento (prioridade BAIXA): 4, 2 ou 1 questionário por mês. NULL = parâmetro QUESTIONARIOS_POR_MES_PADRAO']
+  desfecho                text        [check: `desfecho IN ('ALTA_APS', 'AGUARDANDO_EXAMES_SISREG', 'ENCAMINHADO_PRESENCIAL', 'RECUSA', 'FORA_DE_PERFIL', 'MUDANCA_MUNICIPIO', 'OBITO', 'PERDA_SEGUIMENTO')`, note: 'Obrigatório ao encerrar (capítulo 11)']
+  encerrado_em            timestamptz
+  classificacao_atual_id  bigint      [note: 'Classificação vigente (última gravada no histórico) [FK DEFERRABLE INITIALLY DEFERRED]']
+
+  indexes {
+    (cidadao_id, linha_cuidado) [name: 'acompanhamento_um_ativo_por_linha', note: 'Índice ÚNICO PARCIAL no banco: WHERE status = \'ATIVO\'']
+    (cidadao_id) [name: 'acompanhamento_cidadao_id_idx']
+  }
+
+  checks {
+    `(status = 'ENCERRADO') = (desfecho IS NOT NULL)`
+    `(status = 'ENCERRADO') = (encerrado_em IS NOT NULL)`
+    `(encerrado_em IS NULL) OR (encerrado_em >= incluido_em)`
+  }
+
+  Note: 'O "chamado" do SIT: um cidadão numa linha de cuidado, da inclusão ao desfecho (capítulo 11). Um só ATIVO por cidadão e linha'
+}
+Ref: telemon.acompanhamento.chamado_origem_id > telemon.acompanhamento.id
+Ref: telemon.acompanhamento.cidadao_id > telemon.cidadao.id [delete: cascade]
+Ref: telemon.acompanhamento.classificacao_atual_id > telemon.classificacao.id
+Ref: telemon.acompanhamento.linha_cuidado > telemon.linha_cuidado.codigo
+
+Table telemon.contato {
+  id                bigserial   [pk]
+  cidadao_id        bigint      [not null]
+  acompanhamento_id bigint      [note: 'NULL = o contato cobre todas as linhas ativas do cidadão (múltiplas condições, seção 9 item 3)']
+  realizado_em      timestamptz [not null]
+  modalidade        text        [not null, check: `modalidade IN ('SINCRONO', 'ASSINCRONO')`, note: 'SINCRONO: ligação/vídeo/presencial com o profissional · ASSINCRONO: questionário de automonitoramento, mensagem']
+  canal             text        [not null, check: `canal IN ('PRESENCIAL', 'CHAMADA_VIDEO', 'CHAMADA_VOZ', 'EMAIL', 'MENSAGEM', 'OUTROS', 'NAO_PARTICIPOU')`, note: 'tipoParticipacaoCidadao do PEC (seção 3.1)']
+  sucesso           boolean     [not null, note: 'false = tentativa sem sucesso (conta para perda de seguimento, 11.2)']
+  profissional      text
+  observacao        text
+  registrado_em     timestamptz [not null, default: `now()`]
+
+  indexes {
+    (cidadao_id, realizado_em) [name: 'contato_cidadao_id_realizado_em_idx', note: 'no banco: realizado_em DESC (DBML não tem ordem de coluna em índice)']
+    (acompanhamento_id) [name: 'contato_acompanhamento_id_idx']
+  }
+
+  Note: 'Contato (ou tentativa) com o cidadão, síncrono ou assíncrono'
+}
+Ref: telemon.contato.acompanhamento_id > telemon.acompanhamento.id
+Ref: telemon.contato.cidadao_id > telemon.cidadao.id [delete: cascade]
+
+Table telemon.medicao {
+  id            bigserial   [pk]
+  cidadao_id    bigint      [not null]
+  tipo          text        [not null]
+  valor         numeric     [not null]
+  medido_em     timestamptz [not null, note: 'Momento da medição (não do registro). É a data usada nas janelas das regras']
+  origem        text        [not null, default: 'SIT', check: `origem IN ('PEC', 'SIT', 'AUTOMONITORAMENTO', 'MAPAS', 'DISPOSITIVO')`]
+  contato_id    bigint      [note: 'Contato em que a medição foi coletada, se houver']
+  invalidada    boolean     [not null, default: false, note: 'Correção sem apagar histórico: medição invalidada não entra no cálculo']
+  registrado_em timestamptz [not null, default: `now()`]
+
+  indexes {
+    (cidadao_id, tipo, medido_em) [name: 'medicao_cidadao_id_tipo_medido_em_idx', note: 'no banco: medido_em DESC (DBML não tem ordem de coluna em índice)']
+  }
+
+  Note: 'Medições do cidadão (PEC, SIT, automonitoramento, MAPA, dispositivos)'
+}
+Ref: telemon.medicao.cidadao_id > telemon.cidadao.id [delete: cascade]
+Ref: telemon.medicao.contato_id > telemon.contato.id
+Ref: telemon.medicao.tipo > telemon.tipo_medicao.codigo
+
+Table telemon.achado {
+  id            bigserial   [pk]
+  cidadao_id    bigint      [not null]
+  fator         text        [not null]
+  inicio_em     timestamptz [not null, default: `now()`]
+  fim_em        timestamptz [note: 'Encerra o achado. Sem fim_em, vale por fator.validade_dias (ou indefinidamente)']
+  origem        text        [not null, default: 'SIT']
+  contato_id    bigint
+  observacao    text
+  registrado_em timestamptz [not null, default: `now()`]
+
+  indexes {
+    (cidadao_id, fator) [name: 'achado_cidadao_id_fator_idx']
+  }
+
+  checks {
+    `(fim_em IS NULL) OR (fim_em >= inicio_em)`
+  }
+
+  Note: 'Fator registrado diretamente para o cidadão: sintoma, sinal, barreira, uso de insulina, autocuidado comprometido...'
+}
+Ref: telemon.achado.cidadao_id > telemon.cidadao.id [delete: cascade]
+Ref: telemon.achado.contato_id > telemon.contato.id
+Ref: telemon.achado.fator > telemon.fator.codigo
+
+Table telemon.evento_assistencial {
+  id            bigserial   [pk]
+  cidadao_id    bigint      [not null]
+  tipo          text        [not null]
+  ocorrido_em   timestamptz [not null]
+  origem        text        [not null, default: 'SIT']
+  observacao    text
+  registrado_em timestamptz [not null, default: `now()`]
+
+  indexes {
+    (cidadao_id, tipo, ocorrido_em) [name: 'evento_assistencial_cidadao_id_tipo_ocorrido_em_idx', note: 'no banco: ocorrido_em DESC (DBML não tem ordem de coluna em índice)']
+  }
+
+  Note: 'Atendimentos de urgência e internações (SIT seção 11 / PEC), contados na dimensão B'
+}
+Ref: telemon.evento_assistencial.cidadao_id > telemon.cidadao.id [delete: cascade]
+Ref: telemon.evento_assistencial.tipo > telemon.tipo_evento.codigo
+
+Table telemon.orientacao {
+  id                  bigserial [pk]
+  cidadao_id          bigint    [not null]
+  acompanhamento_id   bigint    [note: 'NULL = vale para todas as linhas do cidadão']
+  contato_id          bigint    [not null, note: 'Contato em que a orientação foi dada']
+  descricao           text      [not null]
+  status              text      [not null, default: 'PENDENTE', check: `status IN ('PENDENTE', 'CUMPRIDA', 'NAO_CUMPRIDA')`]
+  avaliada_contato_id bigint    [note: 'Contato em que foi avaliada (cumprida ou não)']
+
+  indexes {
+    (cidadao_id, avaliada_contato_id) [name: 'orientacao_cidadao_id_avaliada_contato_id_idx']
+    (avaliada_contato_id) [name: 'orientacao_avaliada_contato_id_idx']
+  }
+
+  checks {
+    `(status = 'PENDENTE') = (avaliada_contato_id IS NULL)`
+    `avaliada_contato_id IS DISTINCT FROM contato_id`
+  }
+
+  Note: 'Orientação dada num contato e avaliada num contato seguinte. Base da adesão (seção 9.1, dimensão D)'
+}
+Ref: telemon.orientacao.acompanhamento_id > telemon.acompanhamento.id
+Ref: telemon.orientacao.avaliada_contato_id > telemon.contato.id
+Ref: telemon.orientacao.cidadao_id > telemon.cidadao.id [delete: cascade]
+Ref: telemon.orientacao.contato_id > telemon.contato.id
+
+// -----------------------------------------------------------------------------
+// Resultado da classificação: histórico e alertas com prazo (gravados pelo motor)
+// -----------------------------------------------------------------------------
+
+Table telemon.classificacao {
+  id                 bigserial   [pk]
+  acompanhamento_id  bigint      [not null]
+  matriz_id          int         [not null, note: 'Versão da matriz usada no cálculo']
+  calculada_em       timestamptz [not null, default: `now()`]
+  motivo             text        [not null, note: 'O que disparou o recálculo (nova medição, contato, rotina diária...)']
+  pontos_a           int         [not null, check: `pontos_a >= 0`]
+  pontos_b           int         [not null, check: `pontos_b >= 0`]
+  pontos_c           int         [not null, check: `pontos_c >= 0`]
+  pontos_d           int         [not null, check: `pontos_d >= 0`]
+  pontos_e           int         [not null, check: `pontos_e >= 0`]
+  escore             int         [not null]
+  nivel_criticidade  text        [note: 'Nível do critério de A que contou (Leve, Moderado, Grave, Crítico)']
+  prioridade         text        [not null]
+  prioridade_forcada boolean     [not null, default: false, note: 'true = prioridade ALTA imposta por gatilho PRIORIDADE_ALTA, independentemente do escore']
+  alerta_vital       boolean     [not null, default: false, note: 'true = pontos_a >= PONTOS_ALERTA_VITAL (criticidade 6): contato em 24 h, qualquer que seja o escore']
+  modalidade         text        [not null, check: `modalidade IN ('SINCRONO', 'ASSINCRONO')`, note: 'Modalidade da faixa (o 1º contato é sempre síncrono, mesmo em BAIXA)']
+  adesao_pct         numeric     [check: `(adesao_pct >= (0)::numeric) AND (adesao_pct <= (100)::numeric)`, note: '% de orientações cumpridas na última avaliação. NULL = ainda não avaliada (1º contato)']
+  detalhe            jsonb       [not null, default: '{}', note: 'Explicação: critérios e gatilhos atendidos, com evidências e a assinatura do resultado (formato na especificação)']
+
+  indexes {
+    (acompanhamento_id, calculada_em) [name: 'classificacao_acompanhamento_id_calculada_em_idx', note: 'no banco: calculada_em DESC (DBML não tem ordem de coluna em índice)']
+  }
+
+  checks {
+    `escore = ((((pontos_a + pontos_b) + pontos_c) + pontos_d) + pontos_e)`
+  }
+
+  Note: 'Histórico de classificações de um acompanhamento. Grava-se uma linha nova só quando o resultado muda'
+}
+Ref: telemon.classificacao.acompanhamento_id > telemon.acompanhamento.id [delete: cascade]
+Ref: telemon.classificacao.matriz_id > telemon.matriz.id
+Ref: telemon.classificacao.prioridade > telemon.faixa_prioridade.prioridade
+
+Table telemon.alerta {
+  id                bigserial   [pk]
+  acompanhamento_id bigint      [not null]
+  tipo              text        [not null, check: `tipo IN ('CRITICIDADE_VITAL', 'ESCORE_ALTO', 'GATILHO', 'PERDA_SEGUIMENTO')`, note: 'CRITICIDADE_VITAL (A = 6, 24 h) · ESCORE_ALTO (prioridade ALTA, 72 h) · GATILHO (regra da linha) · PERDA_SEGUIMENTO (tentativas sem sucesso)']
+  gatilho_id        int
+  gatilho_chave     int         [note: 'Calculada: gatilho_id ou 0. Permite a unicidade de pendência por tipo e gatilho [coluna gerada: GENERATED ALWAYS AS (COALESCE(gatilho_id, 0)) STORED]']
+  descricao         text        [not null]
+  exige_contato     boolean     [not null, default: true, note: 'true = entra na fila do operador com precedência e o prazo se cumpre com contato síncrono · false = decisão só da supervisão (NAVEGACAO_APS, ROTEAMENTO, PERDA_SEGUIMENTO)']
+  criado_em         timestamptz [not null, default: `now()`]
+  prazo_em          timestamptz [note: 'criado_em + prazo do tipo/gatilho']
+  evidencia_ate     timestamptz [note: 'Data do dado mais recente que sustentou o alerta. Um mesmo dado nunca gera dois alertas']
+  status            text        [not null, default: 'ABERTO', check: `status IN ('ABERTO', 'CONTATADO', 'RESOLVIDO', 'CANCELADO')`, note: 'ABERTO aguarda contato · CONTATADO contato feito, aguarda conduta · RESOLVIDO conduta registrada ou condição normalizada · CANCELADO encerrado ou deixou de valer antes do contato']
+  contatado_em      timestamptz [note: 'Quando foi feito o contato síncrono que cumpriu o prazo']
+  contato_id        bigint      [note: 'Contato que cumpriu o prazo']
+  resolvido_em      timestamptz [note: 'Quando foi resolvido ou cancelado']
+  conduta           text        [note: 'Conduta da supervisão ou motivo do encerramento automático']
+
+  indexes {
+    (acompanhamento_id, tipo, gatilho_chave) [name: 'alerta_um_pendente', note: 'Índice ÚNICO PARCIAL no banco: WHERE status IN (\'ABERTO\', \'CONTATADO\')']
+    (status, prazo_em) [name: 'alerta_status_prazo_em_idx']
+    (acompanhamento_id) [name: 'alerta_acompanhamento_id_idx']
+  }
+
+  checks {
+    `(tipo = 'GATILHO') = (gatilho_id IS NOT NULL)`
+    `(status <> 'CONTATADO') OR (contatado_em IS NOT NULL)`
+    `(status IN ('RESOLVIDO', 'CANCELADO')) = (resolvido_em IS NOT NULL)`
+  }
+
+  Note: 'Pendências com prazo (SLA) geradas pela classificação ou pelos contatos'
+}
+Ref: telemon.alerta.acompanhamento_id > telemon.acompanhamento.id [delete: cascade]
+Ref: telemon.alerta.contato_id > telemon.contato.id
+Ref: telemon.alerta.gatilho_id > telemon.gatilho.id
+
+TableGroup catalogo [color: #3B82F6] {
+  telemon.parametro
+  telemon.linha_cuidado
+  telemon.matriz
+  telemon.faixa_prioridade
+  telemon.tipo_medicao
+  telemon.tipo_evento
+  telemon.fator
+  telemon.grupo_fator
+  telemon.fator_codigo_clinico
+  telemon.criterio
+  telemon.gatilho
+  telemon.regra
+  telemon.regra_condicao
+
+  Note: 'Catálogo / parametrização: as matrizes do protocolo como dados (muda só com nova versão do protocolo)'
+}
+
+TableGroup operacional [color: #10B981] {
+  telemon.unidade_saude
+  telemon.cidadao
+  telemon.problema_condicao
+  telemon.acompanhamento
+  telemon.contato
+  telemon.medicao
+  telemon.achado
+  telemon.evento_assistencial
+  telemon.orientacao
+
+  Note: 'Dados operacionais: o que acontece com o cidadão (SIT, PEC, automonitoramento)'
+}
+
+TableGroup resultado [color: #F59E0B] {
+  telemon.classificacao
+  telemon.alerta
+
+  Note: 'Resultado da classificação: histórico e alertas com prazo (gravados pelo motor)'
+}

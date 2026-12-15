@@ -24,6 +24,7 @@ aplicação, conforme [docs/especificacao_do_motor.md](docs/especificacao_do_mot
 |---|---|
 | `sql/01_estrutura.sql` | DDL do schema `telemon` com `COMMENT ON` em tabelas e colunas |
 | `sql/02_catalogo.sql` | Dados do catálogo: parâmetros, faixas, linhas, fatores, códigos CID/CIAP e as 5 matrizes |
+| `telemonitoramento.dbml` | A mesma estrutura em DBML, para [dbdiagram.io](https://dbdiagram.io) e ferramentas DBML |
 | `instalar.sh` | Roda os dois arquivos num banco vazio e ajusta o fuso para `America/Manaus` |
 | `docs/especificacao_do_motor.md` | Regras de cálculo, alertas, adesão, agenda e fila, com exemplo |
 | `docs/dicionario_de_dados.md` | Dicionário de dados gerado do banco (colunas, domínios, chaves) |
@@ -125,6 +126,9 @@ erDiagram
     }
 ```
 
+O diagrama completo, com todas as colunas, está em `telemonitoramento.dbml`
+(seção [Versão DBML](#versão-dbml)).
+
 Três blocos:
 
 1. **Catálogo** (`linha_cuidado` a `regra_condicao`): o que a matriz diz.
@@ -134,6 +138,31 @@ Três blocos:
 3. **Resultado** (`classificacao`, `alerta`): o que o motor calcula. O
    histórico só ganha uma linha quando o resultado muda, e o `detalhe` (jsonb)
    guarda os critérios atendidos e as evidências.
+
+## Versão DBML
+
+`telemonitoramento.dbml` descreve as 24 tabelas com colunas, tipos, padrões,
+`CHECK`s, chaves estrangeiras (com `ON DELETE CASCADE`), índices e as
+descrições de tabelas e colunas. As tabelas estão em três grupos coloridos:
+catálogo, operacional e resultado.
+
+- **Ver o diagrama**: colar o conteúdo em [dbdiagram.io](https://dbdiagram.io/d).
+- **Gerar SQL a partir do DBML**: `npx @dbml/cli dbml2sql telemonitoramento.dbml --postgres`.
+
+A fonte da verdade continua sendo `sql/01_estrutura.sql`; o DBML foi gerado a
+partir do banco instalado. Exportado de volta para PostgreSQL, ele reproduz a
+mesma estrutura, exceto quatro pontos que o DBML não representa, anotados nas
+próprias tabelas:
+
+| No banco | No DBML |
+|---|---|
+| Índices únicos parciais (`acompanhamento_um_ativo_por_linha`, `alerta_um_pendente`, `matriz_uma_ativa_por_linha`) | Índice comum, com nota `WHERE ...` |
+| Coluna gerada `alerta.gatilho_chave` | `int`, com nota |
+| FK adiável `acompanhamento.classificacao_atual_id` | FK comum, com nota |
+| Colunas `DESC` em índices e a visão `vw_matriz_regras` | Ordem ascendente (nota) / ausente |
+
+Depois de mudar a estrutura, um DBML bruto pode ser extraído do banco com
+`npx @dbml/cli db2dbml postgres <url-de-conexão>`.
 
 ## Como a matriz vira dados
 
